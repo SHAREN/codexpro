@@ -42,4 +42,3 @@ First inspect free space and logs. A read-only filesystem following I/O errors m
 6. Confirm all existing Bash and file operations still work. Record exact source commit, release, actual tool list and live evidence; no claim of production acceptance before these checks.
 
 The previously observed live server registered windows_control while the ChatGPT session did not expose it. The isolated protocol test proves server publication, not that an existing ChatGPT connector cache has refreshed. Client-side refresh is a separate acceptance gate.
-

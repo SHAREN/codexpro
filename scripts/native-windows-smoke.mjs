@@ -203,4 +203,3 @@ try {
 } finally {
   await fs.rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 }).catch(error => console.error("fixture cleanup:", error.message));
 }
-
