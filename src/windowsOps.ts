@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { CodexProError } from "./guard.js";
+import { decodeBashOutput } from "./bashOps.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -15,6 +16,7 @@ export const WINDOWS_CONTROL_ACTIONS = [
   "wsl_shutdown",
   "wsl_recover",
   "wsl_terminate",
+  "wsl_start",
   "service_status",
   "service_restart",
   "event_log"
@@ -97,7 +99,7 @@ function boundedLimit(value: number | undefined): number {
 }
 
 function trimOutput(value: unknown): string {
-  const text = String(value ?? "");
+  const text = Buffer.isBuffer(value) ? decodeBashOutput(value, "win32") : String(value ?? "");
   const buffer = Buffer.from(text, "utf8");
   if (buffer.byteLength <= OUTPUT_LIMIT_BYTES) return text.trim();
   return `${buffer.subarray(0, OUTPUT_LIMIT_BYTES).toString("utf8").trim()}\n...[output truncated to ${OUTPUT_LIMIT_BYTES} bytes]`;
@@ -111,7 +113,7 @@ async function runNative(executable: string, args: string[], timeoutMs: number):
       timeout: timeoutMs,
       killSignal: "SIGKILL",
       maxBuffer: 512_000,
-      encoding: "utf8"
+      encoding: "buffer"
     });
     return {
       executable,
@@ -142,7 +144,7 @@ async function runNative(executable: string, args: string[], timeoutMs: number):
 }
 
 function diskSpaceSnapshot(): WindowsDiskSpace[] {
-  const roots = ["C:\\", "D:\\"].filter((root) => fs.existsSync(root));
+  const roots = ["C:\\", "D:\\", "E:\\"].filter((root) => fs.existsSync(root));
   const disks: WindowsDiskSpace[] = [];
   for (const root of roots) {
     try {
@@ -167,8 +169,8 @@ function diskSpaceSnapshot(): WindowsDiskSpace[] {
 
 function normalizeDistro(value: string | undefined): string {
   const distro = value?.trim();
-  if (!distro) throw new CodexProError("distro is required for action=wsl_terminate.");
-  if (distro.length > 128 || /[\r\n\0]/.test(distro)) {
+  if (!distro) throw new CodexProError("distro is required for wsl_terminate or wsl_start.");
+  if (distro.startsWith("-") || distro.length > 128 || /[\r\n\0]/.test(distro)) {
     throw new CodexProError("distro must be a single Windows WSL distribution name up to 128 characters.");
   }
   return distro;
@@ -244,7 +246,7 @@ async function serviceProcessId(
   ].join("; ");
   const result = await runNative(
     powershellExecutable(),
-    ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+    ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
     Math.min(5_000, timeoutMs)
   );
   commands.push(result);
@@ -283,6 +285,11 @@ async function recoverWsl(timeoutMs: number): Promise<{
     commands.push(stop);
     const stopped = await waitForServiceState("WslService", "stopped", Math.min(5_000, timeoutMs), commands);
     if (!stopped) {
+      const pending = await runNative(sc, ["query", "WslService"], Math.min(4_000, timeoutMs));
+      commands.push(pending);
+      if (!pending.ok || !/:\s*3\s+STOP_PENDING\b/i.test(pending.stdout)) {
+        return { ok: false, forcedServiceKill, commands };
+      }
       servicePid = await serviceProcessId("WslService", timeoutMs, commands);
       if (!servicePid) return { ok: false, forcedServiceKill, commands };
       const killed = await runNative(taskkill, ["/PID", String(servicePid), "/F"], Math.min(5_000, timeoutMs));
@@ -384,6 +391,16 @@ export async function runWindowsControl(options: WindowsControlOptions): Promise
       data = { distro };
       break;
     }
+    case "wsl_start": {
+      const distro = normalizeDistro(options.distro);
+      changed = true;
+      // Launch only the named distribution, with no arbitrary Linux command.
+      const result = await runNative(wsl, ["--distribution", distro, "--exec", "/bin/true"], timeoutMs);
+      commands.push(result);
+      ok = result.ok;
+      data = { distro };
+      break;
+    }
     case "service_status": {
       const service = normalizeService(options.service);
       const result = await runNative(sc, ["query", service], timeoutMs);
@@ -406,7 +423,7 @@ export async function runWindowsControl(options: WindowsControlOptions): Promise
       const limit = boundedLimit(options.limit);
       const result = await runNative(
         powershellExecutable(),
-        ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", eventLogScript(eventLog, limit)],
+        ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", eventLogScript(eventLog, limit)],
         timeoutMs
       );
       commands.push(result);
@@ -420,8 +437,6 @@ export async function runWindowsControl(options: WindowsControlOptions): Promise
         WINDOWS_SERVICE_NAMES.map((service) => runNative(sc, ["query", service], Math.min(4_000, timeoutMs)))
       );
       commands.push(...serviceResults);
-      const wslStatus = await runNative(wsl, ["--status"], Math.min(5_000, timeoutMs));
-      commands.push(wslStatus);
       data = {
         uptimeSeconds: Math.trunc(os.uptime()),
         disks,
@@ -430,8 +445,7 @@ export async function runWindowsControl(options: WindowsControlOptions): Promise
           ok: serviceResults[index]?.ok ?? false,
           state: serviceState(serviceResults[index]?.stdout ?? "")
         })),
-        wslResponsive: wslStatus.ok,
-        wslTimedOut: wslStatus.timedOut
+        wslProbe: "not_run; use wsl_status explicitly"
       };
       ok = serviceResults.some((result) => result.ok) || disks.length > 0;
       break;

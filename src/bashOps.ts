@@ -21,6 +21,7 @@ export interface BashResult {
   bashRuntime: BashRuntime;
   bashExecutable: string;
   bashSessionId?: string;
+  timedOut?: boolean;
 }
 
 const SAFE_ALLOWED_PREFIXES = [
@@ -173,7 +174,7 @@ function assertSafeCommand(config: CodexProConfig, command: string): void {
   }
 }
 
-function assertBashSession(config: CodexProConfig, sessionId?: string): string | undefined {
+export function assertBashSession(config: CodexProConfig, sessionId?: string): string | undefined {
   const requested = sessionId?.trim();
   if (!config.bashSessionId) {
     if (config.requireBashSession) {
@@ -284,7 +285,8 @@ function commandPathCandidates(command: string, env: NodeJS.ProcessEnv, platform
       encoding: "utf8",
       env,
       stdio: ["ignore", "pipe", "ignore"],
-      windowsHide: true
+      windowsHide: true,
+      timeout: 3000
     });
     if (result.status !== 0 || typeof result.stdout !== "string") return [];
     return result.stdout.split(/\r?\n/).map((item) => item.trim()).filter(Boolean);
@@ -480,7 +482,8 @@ function terminateProcessTree(child: ChildProcess, signal: NodeJS.Signals): void
     // Force the full tree while the parent PID still identifies its descendants;
     // otherwise the shell can exit first and orphan an output-heavy grandchild.
     const args = ["/pid", String(child.pid), "/t", "/f"];
-    const result = spawnSync("taskkill", args, { stdio: "ignore", windowsHide: true });
+    const taskkill = path.win32.join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe");
+    const result = spawnSync(taskkill, args, { stdio: "ignore", windowsHide: true, timeout: 3000 });
     if (result.status !== 0) child.kill(signal);
     return;
   }
@@ -504,13 +507,27 @@ export async function runBash(
   const cwdResolved = guard.resolve(workspace, options.cwd ?? ".");
   const cwd = cwdResolved.absPath;
   const invocation = resolveBashInvocation(config);
-  const timeoutMs = Math.max(1_000, Math.min(options.timeoutMs ?? 30_000, config.maxBashTimeoutMs));
+  return runBoundedShell(config, workspace, cwd, command, invocation, options.timeoutMs, bashSessionId);
+}
+
+/** Shared bounded output/process lifecycle. The caller selects the executable, never the input. */
+async function runBoundedShell(
+  config: CodexProConfig,
+  workspace: Workspace,
+  cwd: string,
+  command: string,
+  invocation: BashInvocation,
+  requestedTimeout?: number,
+  bashSessionId?: string,
+  env: NodeJS.ProcessEnv = makeEnv(config)
+): Promise<BashResult> {
+  const timeoutMs = Math.max(1_000, Math.min(requestedTimeout ?? 30_000, config.maxBashTimeoutMs));
   const start = Date.now();
 
   return new Promise((resolve, reject) => {
     const child = spawn(invocation.executable, invocation.args(command), {
       cwd,
-      env: makeEnv(config),
+      env,
       stdio: ["ignore", "pipe", "pipe"],
       detached: process.platform !== "win32",
       windowsHide: true
@@ -567,7 +584,13 @@ export async function runBash(
         terminateWithEscalation();
       }
     });
-    child.on("error", reject);
+    child.on("error", (error) => {
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      if (invocation.runtime === "wsl" && process.platform === "win32") {
+        reject(new CodexProError("WSL launch failed; use windows_control or native powershell. " + error.message));
+      } else reject(error);
+    });
     child.on("close", (exitCode, signal) => {
       closed = true;
       clearTimeout(timer);
@@ -577,6 +600,10 @@ export async function runBash(
       let stderr = decodeBashOutput(Buffer.concat(stderrChunks), process.platform, allowTrailingIncompleteUtf8);
       if (killedByTimeout) {
         stderr += `\n[codexpro] Command timed out after ${timeoutMs} ms.`;
+      }
+      if (invocation.runtime === "wsl" && process.platform === "win32" &&
+          (killedByTimeout || /Wsl\/Service\/|CreateInstance\/|E_FAIL|emergency_ro/i.test(stdout + stderr))) {
+        stderr += "\n[codexpro] WSL did not complete normally. For Windows diagnostics use windows_control or native powershell; do not retry indefinitely.";
       }
       const out = trimOutput(redactSensitiveText(stdout), config.maxOutputBytes);
       const err = trimOutput(redactSensitiveText(stderr), config.maxOutputBytes);
@@ -588,11 +615,55 @@ export async function runBash(
         durationMs: Date.now() - start,
         stdout: out.value,
         stderr: err.value,
-        truncated: out.truncated || err.truncated,
+        truncated: killedByOutputLimit || out.truncated || err.truncated,
+        timedOut: killedByTimeout,
         bashRuntime: invocation.runtime,
         bashExecutable: invocation.executable,
         ...(bashSessionId ? { bashSessionId } : {})
       });
     });
   });
+}
+
+/** Explicitly opted-in native Windows shell, not a Linux fallback or sandbox. */
+export async function runPowerShell(
+  config: CodexProConfig,
+  guard: PathGuard,
+  workspace: Workspace,
+  command: string,
+  options: { cwd?: string; timeoutMs?: number; sessionId?: string; engine?: "windows-powershell" | "pwsh" } = {}
+) {
+  if (process.platform !== "win32") throw new CodexProError("powershell requires a native Windows server.");
+  if (config.powershellMode !== "full" || config.writeMode !== "workspace" ||
+      config.toolMode !== "full" || config.connectionTest) {
+    throw new CodexProError("Native PowerShell requires explicit CODEXPRO_POWERSHELL_MODE=full, full tool mode and workspace writes.");
+  }
+  if (!command?.trim()) throw new CodexProError("command is required.");
+  const sessionId = assertBashSession(config, options.sessionId);
+  const cwd = guard.resolve(workspace, options.cwd ?? ".").absPath;
+  // Do not search PATH or invoke WSL, cmd, or a login shell.
+  const engine = options.engine ?? "windows-powershell";
+  const executable = engine === "pwsh"
+    ? path.win32.join(process.env.ProgramW6432 || process.env.ProgramFiles || "C:\\Program Files", "PowerShell", "7", "pwsh.exe")
+    : path.win32.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  if (!fs.existsSync(executable)) throw new CodexProError("Requested native PowerShell engine is not installed: " + engine);
+  // UTF-16LE is the documented native -EncodedCommand transport, not a shell-gate bypass.
+  // This avoids Windows quoting corruption while preserving native PowerShell syntax.
+  const script = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n" +
+    "$OutputEncoding = [Console]::OutputEncoding\n$ProgressPreference = 'SilentlyContinue'\n" +
+    command + "\n$codexproSucceeded = $?\nif (-not $codexproSucceeded) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }";
+  const encoded = Buffer.from(script, "utf16le").toString("base64");
+  if (encoded.length > 24000) throw new CodexProError("PowerShell command is too long; use a reviewed workspace .ps1 script.");
+  const invocation: BashInvocation = {
+    runtime: "native-bash", executable, source: "system",
+    args: () => ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
+  };
+  // Never inherit server authentication/connector secrets, even if Bash inherits its environment.
+  const env = makeRestrictedBashEnv({ ...config, inheritEnv: false });
+  for (const key of ["SystemRoot", "WINDIR", "ComSpec", "TEMP", "TMP", "ProgramFiles", "ProgramW6432", "ProgramFiles(x86)", "ProgramData", "PATHEXT"]) {
+    if (process.env[key]) env[key] = process.env[key];
+  }
+  const { bashRuntime: _runtime, bashExecutable: _executable, bashSessionId: _session, ...result } =
+    await runBoundedShell(config, workspace, cwd, command, invocation, options.timeoutMs, sessionId, env);
+  return { ...result, shell: "powershell", engine, executable };
 }
