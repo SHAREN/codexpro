@@ -1,0 +1,23 @@
+# Serial single-stage CI: do not duplicate already-current verified checks.
+# Fork submissions require a separate reviewed workflow; never queue them here.
+merge_queue:
+  max_parallel_checks: 1
+  mode: serial
+queue_rules:
+- name: default
+  batch_size: 1
+  checks_timeout: 90 minutes
+  max_checks_retries: 0
+  merge_method: merge
+  queue_conditions:
+  - base = main
+  - -from-fork
+  - check-success = @github-actions/build (20)
+  - check-success = @github-actions/build (24)
+priority_rules:
+- name: hotfix
+  conditions:
+  - base = main
+  - label = hotfix
+  priority: 10000
+  allow_checks_interruption: false
