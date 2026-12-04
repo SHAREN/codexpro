@@ -44,7 +44,8 @@ export function gitRuntimeStatus(config: CodexProConfig): GitRuntimeStatus {
     encoding: "utf8",
     maxBuffer: config.maxOutputBytes,
     env: { ...process.env, NO_COLOR: "1" },
-    windowsHide: true
+    windowsHide: true,
+    timeout: 5000
   });
   if (result.error || result.status !== 0) {
     return {

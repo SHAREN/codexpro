@@ -10,7 +10,7 @@ import { repoTree, listFiles, readTextFile, writeTextFile, editTextFile, ensureA
 import { viewWorkspaceImage } from "./imageOps.js";
 import { importAttachmentFile } from "./importOps.js";
 import { searchBackendStatus, searchWorkspace } from "./searchOps.js";
-import { bashRuntimeStatus, runBash } from "./bashOps.js";
+import { assertBashSession, bashRuntimeStatus, runBash, runPowerShell } from "./bashOps.js";
 import { gitDiff, gitDiffStats as readGitDiffStats, gitDiffStatus, gitLog, gitRuntimeStatus, gitStatus } from "./gitOps.js";
 import { readAiBridgeContext, readCodexContext, workspaceSummary } from "./workspaceOps.js";
 import { buildProContext, exportProContext } from "./proContext.js";
@@ -19,6 +19,7 @@ import { listCodexSessions, readCodexSession, readCodexSessionAround, searchCode
 import { TOOL_CARD_LEGACY_URIS, TOOL_CARD_MIME_TYPE, TOOL_CARD_URI, toolCardWidgetHtml } from "./toolCardWidget.js";
 import { hasSecretValue, redactSensitiveText, redactStructured } from "./redact.js";
 import { inspectWorkspace, invalidateWorkspaceAnalysis, reviewWorkspaceChanges } from "./analysis/index.js";
+import { runWindowsControl, WINDOWS_CONTROL_ACTIONS, WINDOWS_EVENT_LOGS, WINDOWS_SERVICE_NAMES } from "./windowsOps.js";
 import { pathRedactions, redactPathsDeep, redactPathsInText } from "./pathLabels.js";
 import { CODEXPRO_VERSION } from "./version.js";
 import { requestCorrelationSnapshot } from "./requestContext.js";
@@ -553,6 +554,8 @@ const FULL_TOOL_NAMES = [
   "codexpro_self_test",
   "codexpro_inventory",
   "load_skill",
+  "windows_control",
+  "powershell",
   "list_workspaces",
   "open_current_workspace",
   "open_workspace",
@@ -586,6 +589,8 @@ const CONNECTION_TEST_HIDDEN_TOOLS = new Set<string>([
   "apply_patch",
   "import_file",
   "bash",
+  "windows_control",
+  "powershell",
   "export_pro_context",
   "handoff_to_agent",
   "handoff_to_codex"
@@ -620,6 +625,14 @@ function toolNamesForMode(config: CodexProConfig): string[] {
     const analysisIndex = names.indexOf("inspect_workspace");
     if (analysisIndex !== -1) names.splice(analysisIndex, 1);
   }
+  if (process.platform !== "win32") {
+    const windowsControlIndex = names.indexOf("windows_control");
+    if (windowsControlIndex !== -1) names.splice(windowsControlIndex, 1);
+  }
+  if (!powershellAvailable(config)) {
+    const index = names.indexOf("powershell");
+    if (index !== -1) names.splice(index, 1);
+  }
   if (config.connectionTest) {
     for (const hiddenTool of CONNECTION_TEST_HIDDEN_TOOLS) {
       const toolIndex = names.indexOf(hiddenTool);
@@ -647,13 +660,20 @@ function registeredToolNames(server: McpServer): string[] {
   return [...(registeredToolNamesByServer.get(server as object) ?? [])];
 }
 
+function powershellAvailable(config: CodexProConfig): boolean {
+  return process.platform === "win32" && config.toolMode === "full" &&
+    config.powershellMode === "full" && config.writeMode === "workspace" && !config.connectionTest;
+}
+
 function shouldRegisterTool(config: CodexProConfig, name: string): boolean {
+  if (name === "powershell" && !powershellAvailable(config)) return false;
   if (config.connectionTest && CONNECTION_TEST_HIDDEN_TOOLS.has(name)) return false;
   if (name === "bash" && config.bashMode === "off") return false;
   if ((name === "write" || name === "edit" || name === "apply_patch" || name === "import_file") && config.writeMode !== "workspace") return false;
   if (name === "codex_sessions") return config.codexSessions !== "off";
   if (name === "read_codex_session") return config.codexSessions === "read";
   if (name === "inspect_workspace" && !config.analysisEnabled) return false;
+  if (name === "windows_control" && process.platform !== "win32") return false;
   if (name === "handoff_to_agent" && config.writeMode === "handoff") return true;
   if (config.toolMode === "full") return true;
   if (config.toolMode === "minimal") return MINIMAL_TOOLS.has(name);
@@ -699,6 +719,7 @@ function serverInstructions(config: CodexProConfig): string {
     "3. Inspect with tree, search, and read. Do not use bash for git status, git diff, cat, sed, grep, rg, find, ls, or file reading.",
     editInstruction,
     bashInstruction,
+    process.platform === "win32" ? "Windows diagnostics/recovery: use windows_control first; use powershell only when enabled for native Windows commands. Both are independent of WSL. Bash remains POSIX/Linux. Never route recovery through a broken WSL instance." : "",
     "6. Keep tool calls minimal. Prefer one targeted search plus show_changes instead of repeated broad inspection calls.",
     config.codexSessions !== "off"
       ? `7. Codex session history access is enabled in ${config.codexSessions} mode. Use it only when the user asks for local Codex session history.`
@@ -1154,7 +1175,7 @@ export function createCodexProServer(
         "Stable wrapper for advanced ChatGPT connector setups. Pass action plus args to call an already-registered CodexPro tool without changing the visible schema; it cannot call tools disabled by the current mode.",
       inputSchema: {
         action: z.string().optional().describe("Action or registered tool name. Use list_actions to see what this server mode allows."),
-        args: z.record(z.any()).optional().describe("Arguments for the selected action. Same shape as the wrapped CodexPro tool.")
+        args: z.record(z.string(), z.any()).optional().describe("Arguments for the selected action. Same shape as the wrapped CodexPro tool.")
       },
       annotations: BASH_ANNOTATIONS,
       _meta: {
@@ -1258,6 +1279,8 @@ export function createCodexProServer(
         widgetDomain: config.widgetDomain,
         authEnabled: Boolean(config.authToken),
         bashMode: config.bashMode,
+        powershellMode: config.powershellMode,
+        powershellAvailable: powershellAvailable(config),
         bashTranscript: config.bashTranscript,
         bashRuntime: config.bashRuntime,
         bashExecutable: config.bashExecutable ?? null,
@@ -1290,6 +1313,93 @@ export function createCodexProServer(
         registeredToolCount: registeredToolNames(server).length
       };
       return textResult(`# CodexPro Server Config\n\n${JSON.stringify(safeConfig, null, 2)}`, safeConfig);
+    }
+  );
+
+  registerCodexTool(
+    config,
+    server,
+    "windows_control",
+    {
+      title: "Windows Control",
+      description:
+        "Native Windows emergency diagnostics and recovery that does not depend on WSL. Only predefined local actions are accepted; arbitrary PowerShell or shell commands are not supported. Use status/disk_space/wsl_status/wsl_list/service_status/event_log for diagnostics, and wsl_shutdown/wsl_recover/wsl_terminate/wsl_start/service_restart only when the user has requested the corresponding system change. wsl_recover may force-terminate only a stuck WslService process after graceful shutdown/stop time out; it does not restart vmcompute or modify WSL disks.",
+      inputSchema: {
+        action: z.enum(WINDOWS_CONTROL_ACTIONS).describe("Predefined native Windows action."),
+        session_id: z.string().optional().describe("Required for system-changing actions when shell session guard is enabled."),
+        service: z.enum(WINDOWS_SERVICE_NAMES).optional().describe("Required for service_status/service_restart. Restricted to WSL/Host Compute services."),
+        distro: z.string().min(1).max(128).optional().describe("Required for wsl_terminate/wsl_start. Exact WSL distribution name."),
+        event_log: z.enum(WINDOWS_EVENT_LOGS).optional().describe("Event source for event_log. Default: wsl."),
+        limit: z.number().int().min(1).max(100).optional().describe("Maximum event records for event_log. Default: 30."),
+        timeout_ms: z.number().int().min(1000).max(30000).optional().describe("Hard timeout for each native Windows command. Default: 8000 ms.")
+      },
+      annotations: LOCAL_WRITE_ANNOTATIONS,
+      _meta: {
+        ...toolCardMeta(),
+        "openai/toolInvocation/invoking": "Running native Windows control...",
+        "openai/toolInvocation/invoked": "Native Windows control complete"
+      }
+    },
+    async (args) => {
+      if (["wsl_shutdown", "wsl_terminate", "wsl_start", "wsl_recover", "service_restart"].includes(args.action)) {
+        if (config.writeMode !== "workspace") throw new CodexProError("Windows recovery requires workspace write mode.");
+        assertBashSession(config, args.session_id);
+      }
+      const result = await runWindowsControl({
+        action: args.action,
+        service: args.service,
+        distro: args.distro,
+        eventLog: args.event_log,
+        limit: args.limit,
+        timeoutMs: args.timeout_ms
+      });
+      const commandLines = result.commands.length
+        ? result.commands.map((command, index) => {
+            const executable = path.basename(command.executable);
+            const state = command.ok ? "ok" : command.timedOut ? "timeout" : `exit ${command.exitCode ?? "?"}`;
+            return `${index + 1}. ${executable} ${command.args.join(" ")} — ${state}, ${command.durationMs} ms`;
+          })
+        : ["No child process was required."];
+      const text = [
+        "# Windows Control",
+        "",
+        `Action: ${result.action}`,
+        `Result: ${result.ok ? "ok" : "failed"}`,
+        `Changed system state: ${result.changed ? "yes" : "no"}`,
+        `Duration: ${result.durationMs} ms`,
+        "",
+        "## Native commands",
+        "",
+        ...commandLines
+      ].join("\n");
+      return textResult(text, { ...result });
+    }
+  );
+
+  registerCodexTool(
+    config,
+    server,
+    "powershell",
+    {
+      title: "Native Windows PowerShell",
+      description: "Run a native Windows PowerShell command or existing workspace .ps1 script, independent of WSL. Available only when explicitly enabled in full trusted local automation mode. This is a full shell, not a filesystem sandbox. Use windows_control for supported diagnostics/recovery; use Bash for POSIX/Linux. Do not access secrets, perform destructive actions, or restart processes/services without explicit owner approval.",
+      inputSchema: {
+        workspace_id: z.string().optional().describe("Workspace id; defaults to selected workspace."),
+        command: z.string().min(1).describe("PowerShell command or invocation of a reviewed .ps1 script."),
+        engine: z.enum(["windows-powershell", "pwsh"]).optional().describe("Explicit native engine. Default Windows PowerShell; pwsh requires PowerShell 7."),
+        cwd: z.string().optional().describe("Working directory relative to the workspace root."),
+        session_id: z.string().optional().describe("Shell session guard, when configured."),
+        timeout_ms: z.number().int().min(1000).max(MAX_BASH_TIMEOUT_MS).optional().describe("Hard timeout in milliseconds; default 30000.")
+      },
+      annotations: BASH_ANNOTATIONS
+    },
+    async (args) => {
+      const workspace = workspaces.getWorkspace(args.workspace_id);
+      const result = await runPowerShell(config, guard, workspace, args.command, {
+        cwd: args.cwd, timeoutMs: args.timeout_ms, sessionId: args.session_id, engine: args.engine
+      });
+      return textResult("PowerShell exit " + result.exitCode + "\n" + result.stdout + "\n" + result.stderr,
+        { workspace_id: workspace.id, root: workspace.root, ...result });
     }
   );
 

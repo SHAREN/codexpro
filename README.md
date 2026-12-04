@@ -206,3 +206,7 @@ npm run release:publish
 - [Changelog](CHANGELOG.md)
 - [ChatGPT Control / Threads integration](docs/chatgpt-control-integration.md) *(SHAREN fork)*
 - [Contributors](CONTRIBUTORS.md)
+
+### Native Windows recovery (independent of WSL)
+
+Windows servers in full tool mode expose `windows_control`. Trusted Windows owners can explicitly opt into `CODEXPRO_POWERSHELL_MODE=full` with workspace write mode for a separate native `powershell` tool. See [Windows-native operation and recovery](docs/native-windows-recovery.md) for safety, discovery, and real Windows acceptance tests.
